@@ -313,6 +313,21 @@ python 02_generate_dataset.py --stage merge --output-dir dataset_output
 
 # 本地规则自检，不访问模型
 python 02_generate_dataset.py --self-test
+
+# nohup启动脚本
+mkdir -p "/nvme/大模型三水论文/sanshui_MD_1104_shard_04_05_jsonl"
+nohup python -u 02_generate_dataset.py \
+  --input-dir "/nvme/大模型三水论文/sanshui_MD_1104_shard_04_05" \
+  --output-dir "/nvme/大模型三水论文/sanshui_MD_1104_shard_04_05_jsonl" \
+  --base-url "http://192.168.141.11:8005/v1" \
+  --model "Qwen3.8-27B-FP8" \
+  --jsonl-name "sanshui_MD_1104_shard_04_05.jsonl" \
+  --pdf-dir "/nvme/大模型三水论文/20261102提供" \
+  --read-pdf-pages \
+  > "/nvme/大模型三水论文/sanshui_MD_1104_shard_04_05_jsonl/nohup.log" 2>&1 &
+echo "PID=$!"
+# 需要覆盖已有 JSON 时，在 --read-pdf-pages 后追加 --overwrite
+# --dry-run 和 --self-test 不要和这次生成一起用
 ```
 
 已生成的 JSON 会跳过，中断后直接再跑即可继续。要覆盖旧结果，加上 `--overwrite`。质量过滤后变成空数组的文件同样会被跳过，需要重做时也要加 `--overwrite`。

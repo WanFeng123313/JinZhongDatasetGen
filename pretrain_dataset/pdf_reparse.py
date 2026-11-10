@@ -19,17 +19,32 @@ def has_page_continuation(text: str) -> bool:
 
 
 def locate_pdf(markdown_path: Path, input_dir: Path, pdf_dir: Path) -> Path | None:
+    """按 MinerU 目录找回原 PDF。
+
+    ``.../论文编号/hybrid_auto/前缀_论文编号.md`` 对应 ``.../论文编号.pdf``。
+    也接受去掉 ``hybrid_auto`` 后与 Markdown 同名的 PDF。
+    """
     if not pdf_dir.is_dir():
         return None
     try:
         relative = markdown_path.relative_to(input_dir)
     except ValueError:
         relative = Path(markdown_path.name)
+    candidates: list[Path] = []
+    paper_dir = relative.parent.parent
+    if relative.parent.name == "hybrid_auto" and paper_dir.name not in {"", "."}:
+        candidates.append(pdf_dir / paper_dir.parent / f"{paper_dir.name}.pdf")
     parts = [part for part in relative.parts if part != "hybrid_auto"]
-    candidate = pdf_dir.joinpath(*parts).with_suffix(".pdf")
-    if candidate.is_file():
-        return candidate
-    matches = [path for path in pdf_dir.rglob(markdown_path.stem + ".pdf") if path.is_file()]
+    mirrored = pdf_dir.joinpath(*parts)
+    candidates.append(mirrored.with_suffix(".pdf"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    if relative.parent.name == "hybrid_auto" and paper_dir.name not in {"", "."}:
+        paper_id = paper_dir.name
+    else:
+        paper_id = markdown_path.stem
+    matches = [path for path in pdf_dir.rglob(paper_id + ".pdf") if path.is_file()]
     if len(matches) == 1:
         return matches[0]
     return None
