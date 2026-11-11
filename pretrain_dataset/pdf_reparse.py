@@ -18,14 +18,8 @@ def has_page_continuation(text: str) -> bool:
     return any(marker in text for marker in _CONTINUE_MARKERS)
 
 
-def locate_pdf(markdown_path: Path, input_dir: Path, pdf_dir: Path) -> Path | None:
-    """按 MinerU 目录找回原 PDF。
-
-    ``.../论文编号/hybrid_auto/前缀_论文编号.md`` 对应 ``.../论文编号.pdf``。
-    也接受去掉 ``hybrid_auto`` 后与 Markdown 同名的 PDF。
-    """
-    if not pdf_dir.is_dir():
-        return None
+def _pdf_candidates(markdown_path: Path, input_dir: Path, pdf_dir: Path) -> tuple[list[Path], str]:
+    """返回优先候选路径，以及找不到文件时用于全目录搜索的论文编号。"""
     try:
         relative = markdown_path.relative_to(input_dir)
     except ValueError:
@@ -34,20 +28,47 @@ def locate_pdf(markdown_path: Path, input_dir: Path, pdf_dir: Path) -> Path | No
     paper_dir = relative.parent.parent
     if relative.parent.name == "hybrid_auto" and paper_dir.name not in {"", "."}:
         candidates.append(pdf_dir / paper_dir.parent / f"{paper_dir.name}.pdf")
-    parts = [part for part in relative.parts if part != "hybrid_auto"]
-    mirrored = pdf_dir.joinpath(*parts)
-    candidates.append(mirrored.with_suffix(".pdf"))
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    if relative.parent.name == "hybrid_auto" and paper_dir.name not in {"", "."}:
         paper_id = paper_dir.name
     else:
         paper_id = markdown_path.stem
+    parts = [part for part in relative.parts if part != "hybrid_auto"]
+    candidates.append(pdf_dir.joinpath(*parts).with_suffix(".pdf"))
+    return candidates, paper_id
+
+
+def locate_pdf(markdown_path: Path, input_dir: Path, pdf_dir: Path) -> Path | None:
+    """按 MinerU 目录找回原 PDF。
+
+    ``.../论文编号/hybrid_auto/前缀_论文编号.md`` 对应 ``.../论文编号.pdf``。
+    也接受去掉 ``hybrid_auto`` 后与 Markdown 同名的 PDF。
+    """
+    if not pdf_dir.is_dir():
+        return None
+    candidates, paper_id = _pdf_candidates(markdown_path, input_dir, pdf_dir)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
     matches = [path for path in pdf_dir.rglob(paper_id + ".pdf") if path.is_file()]
     if len(matches) == 1:
         return matches[0]
     return None
+
+
+def pdf_path_label(markdown_path: Path, input_dir: Path, pdf_dir: Path) -> str:
+    """从 ``--pdf-dir`` 的最后一级目录开始的相对路径。文件不存在时仍给出预期路径。"""
+    found = locate_pdf(markdown_path, input_dir, pdf_dir)
+    if found is not None:
+        target = found
+    else:
+        candidates, _paper_id = _pdf_candidates(markdown_path, input_dir, pdf_dir)
+        target = candidates[0] if candidates else None
+    if target is None:
+        return ""
+    try:
+        relative = target.relative_to(pdf_dir)
+    except ValueError:
+        relative = Path(target.name)
+    return Path(pdf_dir.name, *relative.parts).as_posix()
 
 
 def render_pdf_pages(pdf_path: Path, config: Config, dpi: int = 150, max_pages: int = 12) -> list[Path]:

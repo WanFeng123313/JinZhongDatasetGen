@@ -5,6 +5,10 @@
     {
       "paper_title": "...",
       "text": "...",
+      "pdf_path": "pdf目录名/相对路径/论文编号.pdf",
+      "has_page_continuation": false,
+      "has_formula": false,
+      "has_table": false,
       "metadata": {
         "domain": "...",
         "subdomain": "...",

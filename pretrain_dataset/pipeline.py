@@ -18,7 +18,12 @@ from pretrain_dataset.quality import (
     salvage_record,
     tidy_page_markdown,
 )
-from pretrain_dataset.pdf_reparse import has_page_continuation, locate_pdf, render_pdf_pages
+from pretrain_dataset.pdf_reparse import (
+    has_page_continuation,
+    locate_pdf,
+    pdf_path_label,
+    render_pdf_pages,
+)
 from pretrain_dataset.prompts import (
     build_chunk_messages,
     build_classify_messages,
@@ -150,10 +155,21 @@ def _fill_labels(domain: str, subdomain: str, english: bool) -> tuple[str, str]:
 def _labels_rejected(meta: dict[str, str]) -> bool:
     if (meta["domain"], meta["subdomain"]) in {("综合", "综合"), ("General", "General")}:
         return True
-    return meta["language"] == "English" and (_has_cjk(meta["domain"]) or _has_cjk(meta["subdomain"]))
+    domain = meta["domain"]
+    if meta["language"] == "English" and (_has_cjk(domain) or _has_cjk(meta["subdomain"])):
+        return True
+    if meta["language"] == "中文" and domain and not _has_cjk(domain) and re.search(r"[A-Za-z]", domain):
+        return True
+    return False
 
 
 def _normalize_language(value: str, sample_text: str) -> str:
+    prose = re.sub(r"\$\$[\s\S]+?\$\$|\$[^$\n]+?\$", " ", sample_text)
+    cjk_all = sum(1 for char in prose if "\u4e00" <= char <= "\u9fff")
+    latin_all = sum(1 for char in prose if char.isascii() and char.isalpha())
+    # 中文论文常附英文摘要。正文汉字不少于拉丁字母时，整篇仍算中文。
+    if cjk_all >= 80 and cjk_all > latin_all:
+        return "中文"
     chinese_parts = [
         part
         for part in re.split(r"\n\n+", sample_text)
@@ -303,6 +319,8 @@ class PaperProcessor:
 
     def process_file(self, markdown_path: Path) -> list[dict]:
         raw = markdown_path.read_text(encoding="utf-8-sig", errors="replace")
+        page_continued = has_page_continuation(raw)
+        pdf_path = pdf_path_label(markdown_path, self.config.input_dir, self.config.pdf_dir)
         raw = self._reparse_continued_pdf(markdown_path, raw)
         trimmed = detach_extra_articles(raw)
         if trimmed != raw:
@@ -362,7 +380,8 @@ class PaperProcessor:
         if carried and records:
             records[-1]["text"] = cleanup_record_text(f"{records[-1]['text']}\n\n{carried}")
         records = apply_document_metadata(records, meta)
-        return _drop_low_quality_records(records, source, self.config.min_chars)
+        records = _drop_low_quality_records(records, source, self.config.min_chars)
+        return _annotate_content_flags(records, pdf_path, page_continued)
 
     def _reparse_continued_pdf(self, markdown_path: Path, raw: str) -> str:
         if not self.config.read_pdf_pages or not has_page_continuation(raw):
@@ -565,7 +584,7 @@ class PaperProcessor:
 
     def _classify(self, cleaned: str, source: str, title_hint: str) -> dict[str, str]:
         head = cleaned[:3500]
-        english = document_is_english(cleaned)
+        english = _normalize_language("", cleaned) == "English"
         messages = build_classify_messages(head, source, title_hint, english)
         try:
             content = self.client.complete(messages, 512)
@@ -765,6 +784,38 @@ def _split_chunk(
     ]
 
 
+_FORMULA_RE = re.compile(r"\$\$[\s\S]+?\$\$|(?<!\$)\$(?!\$)[^$\n]+?\$")
+_TABLE_SEPARATOR_RE = re.compile(
+    r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$",
+    re.M,
+)
+_HTML_TABLE_RE = re.compile(r"<table\b", re.I)
+
+
+def text_has_formula(text: str) -> bool:
+    return _FORMULA_RE.search(text) is not None
+
+
+def text_has_table(text: str) -> bool:
+    if _HTML_TABLE_RE.search(text) or _TABLE_SEPARATOR_RE.search(text):
+        return True
+    pipe_rows = [
+        line for line in text.splitlines() if line.strip().startswith("|") and line.count("|") >= 2
+    ]
+    return len(pipe_rows) >= 2
+
+
+def _annotate_content_flags(records: list[dict], pdf_path: str, page_continued: bool) -> list[dict]:
+    """给每条记录补上 PDF 路径，以及转页、公式、表格标记。"""
+    for record in records:
+        text = record.get("text") if isinstance(record.get("text"), str) else ""
+        record["pdf_path"] = pdf_path
+        record["has_page_continuation"] = page_continued
+        record["has_formula"] = text_has_formula(text)
+        record["has_table"] = text_has_table(text)
+    return records
+
+
 def write_paper_json(path: Path, records: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
@@ -843,15 +894,36 @@ def jsonl_output_paths(config: Config, paper_count: int) -> list[Path]:
     ]
 
 
-def merge_jsonl(config: Config) -> tuple[int, int]:
-    papers = discover_markdowns(config)
+def completed_shard(
+    finished: bytearray,
+    index: int,
+    paper_count: int,
+    flushed: set[int],
+    shard_size: int = JSONL_SHARD_SIZE,
+) -> int | None:
+    """这一篇完成后，若它所在的整档都已结束，返回档号。"""
+    shard = index // shard_size
+    if shard in flushed:
+        return None
+    start = shard * shard_size
+    end = min(start + shard_size, paper_count)
+    if any(not finished[i] for i in range(start, end)):
+        return None
+    return shard
+
+
+def write_jsonl_shard(config: Config, papers: list[Path], shard_index: int) -> tuple[int, int]:
+    """把输入顺序中的一档写成 JSONL。没有 JSON 的篇目仍占位，但不写入记录。"""
     destinations = jsonl_output_paths(config, len(papers))
-    config.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-    handles = [path.open("w", encoding="utf-8") for path in destinations]
+    destination = destinations[shard_index]
+    start = shard_index * JSONL_SHARD_SIZE
+    end = min(start + JSONL_SHARD_SIZE, len(papers))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(destination.name + ".tmp")
     file_count = 0
     record_count = 0
-    try:
-        for index, markdown_path in enumerate(papers):
+    with temporary.open("w", encoding="utf-8") as handle:
+        for markdown_path in papers[start:end]:
             json_path = output_json_path(config, markdown_path)
             if not json_path.is_file():
                 continue
@@ -864,16 +936,34 @@ def merge_jsonl(config: Config) -> tuple[int, int]:
                 logger.warning("跳过非数组 JSON：%s", json_path)
                 continue
             file_count += 1
-            handle = handles[index // JSONL_SHARD_SIZE]
             for record in data:
                 if not valid_record(record):
                     logger.warning("跳过字段不完整的记录：%s", json_path)
                     continue
                 handle.write(json.dumps(record, ensure_ascii=False) + "\n")
                 record_count += 1
-    finally:
-        for handle in handles:
-            handle.close()
+    temporary.replace(destination)
+    logger.info(
+        "已落盘分片 %s/%s：%s 个 JSON，%s 条样本 -> %s",
+        shard_index + 1,
+        len(destinations),
+        file_count,
+        record_count,
+        destination.name,
+    )
+    return file_count, record_count
+
+
+def merge_jsonl(config: Config) -> tuple[int, int]:
+    papers = discover_markdowns(config)
+    destinations = jsonl_output_paths(config, len(papers))
+    file_count = 0
+    record_count = 0
+    for shard_index in range(len(destinations)):
+        files, records = write_jsonl_shard(config, papers, shard_index)
+        file_count += files
+        record_count += records
+        audit_jsonl(destinations[shard_index])
     logger.info(
         "已汇总 %s 个 JSON，%s 条样本，共 %s 个 JSONL -> %s",
         file_count,
@@ -881,6 +971,4 @@ def merge_jsonl(config: Config) -> tuple[int, int]:
         len(destinations),
         ", ".join(path.name for path in destinations),
     )
-    for path in destinations:
-        audit_jsonl(path)
     return file_count, record_count

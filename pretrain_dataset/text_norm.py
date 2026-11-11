@@ -23,6 +23,16 @@ _SUB_DIGITS = str.maketrans("0123456789+-", "₀₁₂₃₄₅₆₇₈₉₊�
 _CITATION_LATEX_RE = re.compile(
     r"\$\s*\^\s*\{\s*[0-9０-９①-⑳，,、\s]+\s*\}\s*\$"
 )
+_CITE_GROUP = (
+    r"[\[［【]\s*[0-9０-９]{1,3}"
+    r"(?:\s*(?:[-–—－~～]|\\sim|，|,|、)\s*[0-9０-９]{1,3})*"
+    r"\s*[\]］】]"
+)
+_CITE_SUPERSCRIPT_RE = re.compile(
+    rf"\$\s*\^\s*\{{\s*(?:{_CITE_GROUP}\s*)+\}}\s*\$"
+    rf"|\^\s*\{{\s*(?:{_CITE_GROUP}\s*)+\}}"
+)
+_CITE_BRACKET_RE = re.compile(rf"{_CITE_GROUP}(?:[0-9０-９]{{1,3}}(?![0-9０-９]))?")
 _HTML_TABLE_RE = re.compile(r"<table\b[^>]*>[\s\S]*?</table>", re.I)
 _TR_RE = re.compile(r"<tr\b[^>]*>([\s\S]*?)</tr>", re.I)
 _CELL_RE = re.compile(r"<t[dh]\b([^>]*)>([\s\S]*?)</t[dh]>", re.I)
@@ -94,6 +104,106 @@ def _strip_body_lines(text: str) -> str:
 def normalize_number_cjk_spaces(text: str) -> str:
     """去掉公式和标题以外、汉字与阿拉伯数字之间的空白。"""
     return map_outside_math(text, _strip_body_lines)
+
+
+def _join_thousands(chunk: str) -> str:
+    """把“24 000个”这种千分空格收成一个数，不改电话和英文夹杂的数字。"""
+    return re.sub(
+        rf"(?<![\d.])(\d{{1,3}}(?: \d{{3}})+)(?=[{_CJK}])",
+        lambda match: match.group(1).replace(" ", ""),
+        chunk,
+    )
+
+
+def join_grouped_thousands(text: str) -> str:
+    return map_outside_math(text, _join_thousands)
+
+
+_PUB_LINE_RE = re.compile(
+    r"^(?:[\[［(（]\s*)?(?:收稿日期|文章编号|文献标识码|作者简介|作者单位|通讯作者|责任编辑|基金项目|DOI|doi|Doi)\b"
+    r"|^[（(]\s*(?:作者单位|责任编辑|通讯作者)\s*[:：][^）)]{0,80}[）)]$"
+    r"|^作者简介\s*[:：].{0,240}$"
+    r"|^[（(][^（）()]{2,40}(?:大学|学院|研究所|研究院|编辑部)[^（）()]{0,12}[）)]$"
+)
+
+
+def _is_publication_line(stripped: str) -> bool:
+    if not stripped or len(stripped) > 240:
+        return False
+    return _PUB_LINE_RE.match(stripped) is not None
+
+
+def _map_outside_fences(text: str, fn) -> str:
+    parts = re.split(r"(```.*?```)", text, flags=re.S)
+    return "".join(part if part.startswith("```") else fn(part) for part in parts)
+
+
+def strip_citation_indexes(text: str) -> str:
+    """去掉正文中的参考文献索引，如 [8]、［1-3］、$^{[8]}$。不改公式里的普通上标。"""
+
+    def strip_plain(chunk: str) -> str:
+        return _CITE_BRACKET_RE.sub("", chunk)
+
+    def strip_chunk(chunk: str) -> str:
+        chunk = _CITE_SUPERSCRIPT_RE.sub("", chunk)
+        chunk = _CITATION_LATEX_RE.sub("", chunk)
+        chunk = map_outside_math(chunk, strip_plain)
+        chunk = re.sub(r"[ \t]{2,}", " ", chunk)
+        chunk = re.sub(r"[ \t]+(?=[。，、；：！？])", "", chunk)
+        return chunk
+
+    return _map_outside_fences(text, strip_chunk)
+
+
+def strip_publication_notes(text: str) -> str:
+    """删掉插进正文的收稿日期、作者单位和基金项目行，并把被它们拆开的句子接上。"""
+    paragraphs = [part.strip() for part in re.split(r"\n\n+", text) if part.strip()]
+    kept: list[str] = []
+    bridge = False
+    for paragraph in paragraphs:
+        lines = [line for line in paragraph.splitlines() if not _is_publication_line(line.strip())]
+        cleaned = "\n".join(lines).strip()
+        if not cleaned:
+            bridge = True
+            continue
+        if (
+            bridge
+            and kept
+            and not re.search(r"[。！？.!?；;：:]$", kept[-1])
+            and re.match(rf"[{_CJK}]", cleaned)
+            and not cleaned.startswith("|")
+            and not cleaned.startswith("#")
+        ):
+            kept[-1] = kept[-1] + cleaned
+        else:
+            kept.append(cleaned)
+        bridge = False
+    return "\n\n".join(kept)
+
+
+def _restore_clause_line(line: str) -> str:
+    stripped = line.strip()
+    if stripped.startswith("```"):
+        return line
+    if stripped.startswith("|") and stripped.count("|") >= 2:
+        return compact_cjk_spaces(line)
+    return map_outside_math(
+        line,
+        lambda chunk: re.sub(rf"(?<=[{_CJK}]){_HS}+(?=[{_CJK}])", "，", chunk),
+    )
+
+
+def restore_clause_spaces(text: str) -> str:
+    """汉字之间用来断句的空格改成逗号。表格格子里只收紧空格，公式内部不动。"""
+    lines: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            lines.append(line)
+            continue
+        lines.append(line if in_fence else _restore_clause_line(line))
+    return "\n".join(lines)
 
 
 def restore_caption_space(text: str) -> str:
@@ -370,7 +480,7 @@ def prepare_markdown(raw: str) -> tuple[str, str]:
     text = repair_ocr_markup(text)
     text = html_tables_to_markdown(text)
     text = _remove_images_and_captions(text)
-    text = _CITATION_LATEX_RE.sub("", text)
+    text = strip_citation_indexes(text)
     text = _TAG_RE.sub("", text)
     text = html.unescape(text)
     text, title = _drop_title_headings(text)
@@ -384,6 +494,9 @@ def prepare_markdown(raw: str) -> tuple[str, str]:
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     text = join_number_cjk_linebreaks(text)
     text = normalize_number_cjk_spaces(text)
+    text = join_grouped_thousands(text)
+    text = restore_clause_spaces(text)
+    text = strip_publication_notes(text)
     text = repair_decimals(text)
     text = restore_caption_space(text)
     return text.strip(), title
@@ -435,9 +548,13 @@ def cleanup_record_text(text: str) -> str:
         lines = lines[1:]
     text = "\n".join(lines)
     text = _drop_short_figure_lines(text)
+    text = strip_citation_indexes(text)
     text = strip_reference_paragraphs(text)
     text = join_number_cjk_linebreaks(text)
     text = normalize_number_cjk_spaces(text)
+    text = join_grouped_thousands(text)
+    text = restore_clause_spaces(text)
+    text = strip_publication_notes(text)
     text = repair_decimals(text)
     text = restore_caption_space(text)
     text = "\n".join(line.rstrip() for line in text.splitlines())
@@ -613,6 +730,24 @@ def self_check() -> None:
     assert not document_is_english("洪水风险持续上升。" * 20 + " Flood risk.")
     assert paragraph_needs_repair("近30年来 地方政府投入了较多人力 并开展论证")
     assert not paragraph_needs_repair("近30年来，地方政府投入了较多人力，并开展论证。")
+    assert restore_clause_spaces("近30年来 地方政府投入人力。结果表明 周期为10a") == (
+        "近30年来，地方政府投入人力。结果表明，周期为10a"
+    )
+    assert restore_clause_spaces("| 计算范 围 | 汇水 |") == "| 计算范围 | 汇水 |"
+    assert "F _ { a }" in restore_clause_spaces("式中 $F _ { a }$ 仍保留")
+    assert join_grouped_thousands("共有天然湖泊24 000多个") == "共有天然湖泊24000多个"
+    assert join_grouped_thousands("30 093 Ramat David") == "30 093 Ramat David"
+    assert strip_publication_notes("结论已经写完。\n\n（作者单位：福建华电投资公司）") == "结论已经写完。"
+    assert strip_publication_notes("排水管网的实际\n\n[收稿日期] 2016-10-20\n\n状况等基本资料的分析") == (
+        "排水管网的实际状况等基本资料的分析"
+    )
+    assert strip_citation_indexes("信息平台[2]。文献[1-3]表明") == "信息平台。文献表明"
+    assert strip_citation_indexes("均衡。[2]44农业") == "均衡。农业"
+    assert strip_citation_indexes("数据支持 $^{[3]}$ 。") == "数据支持。"
+    assert strip_citation_indexes("参见 $^{[1,2]}$ 与 $^{[1\\sim3]}$。") == "参见 与。"
+    assert strip_citation_indexes("面积为986 km²，速度 $x^{2}$。") == "面积为986 km²，速度 $x^{2}$。"
+    assert strip_citation_indexes("区间 $[0,1]$ 保留") == "区间 $[0,1]$ 保留"
+    assert "[8]" in strip_citation_indexes("```\ncode[8]\n```")
     assert not paragraph_needs_repair("$$\nI_s = K N\n$$")
     assert "摘要正文" in clean_preamble("罗勇钢\n\n摘 要: 摘要正文，用于测试。\n\n关键词: 浊度")
     assert clean_section_title("2.2.1水平潜流人工湿地") == "水平潜流人工湿地"

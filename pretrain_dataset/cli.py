@@ -14,10 +14,12 @@ from pretrain_dataset.llm_client import LLMClient
 from pretrain_dataset.pipeline import (
     PaperProcessor,
     Progress,
+    completed_shard,
     discover_markdowns,
     merge_jsonl,
     output_json_path,
     record_failure,
+    write_jsonl_shard,
     write_paper_json,
 )
 from pretrain_dataset.quality import self_check as quality_self_check
@@ -155,25 +157,39 @@ def generate(config: Config) -> Progress:
 
     progress = Progress(len(files))
     fail_lock = threading.Lock()
+    finished = bytearray(len(files))
+    flushed: set[int] = set()
 
-    def worker(path: Path) -> None:
+    def mark_finished(index: int) -> None:
+        with fail_lock:
+            finished[index] = 1
+            shard = completed_shard(finished, index, len(files), flushed)
+            if shard is None:
+                return
+            flushed.add(shard)
+        write_jsonl_shard(config, files, shard)
+
+    def worker(index: int, path: Path) -> None:
         source = str(path.relative_to(config.input_dir))
         destination = output_json_path(config, path)
-        if destination.exists() and not config.overwrite:
-            progress.update("skip", source)
-            return
         try:
-            records = processor.process_file(path)
-        except Exception as exc:
-            record_failure(config, path, str(exc), fail_lock)
-            logger.exception("处理失败：%s (%s)", source, exc)
-            progress.update("fail", source)
-            return
-        write_paper_json(destination, records)
-        progress.update("ok", source, len(records))
+            if destination.exists() and not config.overwrite:
+                progress.update("skip", source)
+                return
+            try:
+                records = processor.process_file(path)
+            except Exception as exc:
+                record_failure(config, path, str(exc), fail_lock)
+                logger.exception("处理失败：%s (%s)", source, exc)
+                progress.update("fail", source)
+                return
+            write_paper_json(destination, records)
+            progress.update("ok", source, len(records))
+        finally:
+            mark_finished(index)
 
     with ThreadPoolExecutor(max_workers=config.concurrency) as executor:
-        futures = [executor.submit(worker, path) for path in files]
+        futures = [executor.submit(worker, index, path) for index, path in enumerate(files)]
         for future in as_completed(futures):
             future.result()
     logger.info(

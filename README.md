@@ -257,6 +257,10 @@ tail -f {output}/_logs/<run-id>/gpu*_batch*.log
 {
   "paper_title": "论文题目",
   "text": "该章节正文，表格为 Markdown 管道表，公式为 LaTeX",
+  "pdf_path": "20261102提供/中文/Zw1.1/pdf/工程科技Ⅱ辑/桥梁建设/Z2-3155377.pdf",
+  "has_page_continuation": false,
+  "has_formula": true,
+  "has_table": false,
   "metadata": {
     "domain": "水文地质",
     "subdomain": "矿坑涌水预测",
@@ -265,6 +269,8 @@ tail -f {output}/_logs/<run-id>/gpu*_batch*.log
   }
 }
 ```
+
+`pdf_path` 从 `--pdf-dir` 的最后一级目录名开始。`has_page_continuation` 表示这篇原文有转页标记。`has_formula`、`has_table` 表示这条正文里有 LaTeX 公式或表格。
 
 中文论文的 `language` 为 `中文`，`domain` 和 `subdomain` 用简短中文。英文论文的 `language` 为 `English`，学科名用简短英文。
 
@@ -323,6 +329,7 @@ nohup python -u 02_generate_dataset.py \
   --model "Qwen3.8-27B-FP8" \
   --jsonl-name "sanshui_MD_1104_shard_04_05.jsonl" \
   --pdf-dir "/nvme/大模型三水论文/20261102提供" \
+  --overwrite \
   --read-pdf-pages \
   > "/nvme/大模型三水论文/sanshui_MD_1104_shard_04_05_jsonl/nohup.log" 2>&1 &
 echo "PID=$!"
@@ -371,7 +378,7 @@ dataset_output/
 
 `json/` 的相对路径与输入 Markdown 一致，后缀改为 `.json`。JSONL 中每一行是一条记录。失败篇目记在 `failed.jsonl`。开启 `--read-pdf-pages` 后，页面图缓存在 `output-dir/page_cache/<论文编号>/`。
 
-输入 Markdown 不超过 20000 篇时，汇总为一个 `--jsonl-name` 指定的文件。超过 20000 篇时，按输入顺序每 20000 篇写成一个文件，文件名在扩展名前加序号，例如 `pretrain_qwen3.8_27b_00001.jsonl`、`pretrain_qwen3.8_27b_00002.jsonl`。最后一份可以少于 20000 篇。某一篇还没有 JSON 时，它仍占一个名额，后面的论文不会因此提前进入上一份文件。
+输入 Markdown 不超过 20000 篇时，汇总为一个 `--jsonl-name` 指定的文件。超过 20000 篇时，按输入顺序每 20000 篇写成一个文件，文件名在扩展名前加序号，例如 `pretrain_qwen3.8_27b_00001.jsonl`、`pretrain_qwen3.8_27b_00002.jsonl`。最后一份可以少于 20000 篇。某一篇还没有 JSON 时，它仍占一个名额，后面的论文不会因此提前进入上一份文件。生成过程中，某一档里的论文全部处理完（成功、跳过或失败）就立刻落盘该档，不必等整个任务结束。结束时还会再汇总并检查一遍。
 
 ### 处理说明
 
