@@ -1,4 +1,4 @@
-# MinerU 多 GPU 本地批处理（v1.5.5）
+# MinerU 多 GPU 本地批处理（v1.5.6）
 
 将目录内 PDF 递归转为 Markdown。每张 GPU 独立跑本地 MinerU（无 Router / 无远程 API），支持断点续跑、进度条、**索引分片多机并行**。控制台日志带时间戳；索引模式默认不做逐文件 NAS `stat`，启动更快。**中间临时目录默认在本地盘**（`--temp-dir`，勿用 NAS），避免 CIFS `Input/output error`。多机共用 `--output` 时，批处理日志写在 `_logs/<run-id>/`（默认取分片文件名）。
 
@@ -7,6 +7,8 @@
 - 拷贝：`copy_from_index.py`（按分片 TSV 拷 PDF，保持原始相对目录）
 - 清理：`clean_md_output.py`（可选；清理历史整包，保留 md/images/`.success`）
 - 本机对齐版本：`mineru==3.4.5`（conda 环境约 8.4G；参考依赖 `torch==2.11.0` / `vllm==0.20.2`）
+
+**v1.5.6**：`--keep-output md` 可只落盘 `*.md`、不写 `images/`。
 
 **v1.5.5**：默认 `--order size-balanced`（按体积排序后 round-robin 分批，每批体量接近），避免 `small-first` 越往后越慢。
 
@@ -77,22 +79,14 @@ python build_pdf_index.py \
 需要把某个/某些分片 PDF 落到本机盘时，用 `copy_from_index.py`（按 `rel_path` 保持目录结构；同大小 skip；多线程 + `.partial`）：
 
 ```bash
-SRC=/path/to/pdf_root
-DEST=/path/to/local_pdf_root
-IDX=/path/to/pdf_index
-LOG=/path/to/_copy_logs
-mkdir -p "$LOG"
-
 nohup python -u copy_from_index.py \
-  --input "$SRC" \
-  --output "$DEST" \
-  --file-list "$IDX"/shard_00.tsv "$IDX"/shard_01.tsv \
+  --input /path/to/pdf_root \
+  --output /path/to/local_pdf_root \
+  --file-list /path/to/pdf_index/shard_00.tsv /path/to/pdf_index/shard_01.tsv \
   --workers 16 \
-  --log-dir "$LOG" \
+  --log-dir /path/to/_copy_logs \
   --copy-index-to pdf_index \
-  > "$LOG/copy_from_index.log" 2> "$LOG/copy_from_index.err" &
-
-tail -f "$LOG/copy_from_index.progress"
+  > /path/to/_copy_logs/copy_from_index.log 2> /path/to/_copy_logs/copy_from_index.err &
 ```
 
 各机跑任务时：`--input` 填**本机上的论文根目录**（同一套数据，挂载路径可以不同），`--file-list` 指向分到的那份 `shard_XX.tsv`。
@@ -125,7 +119,7 @@ TSV 标记列：`ocr_status`（成功为 `ok`）、`ocr_finished_at`；跳过以
 
 ```bash
 # 试跑 10 篇
-python mineru_local_multi_gpu.py \
+python 01_mineru_local_multi_gpu.py \
   --input /NAS_TYSK/02Data/大模型三水论文/20261102提供/中文/Zw1.1/pdf/哲学与人文科学 \
   --output /mnt/sdc/sanshui_MD_test \
   --gpus 0,1 \
@@ -135,7 +129,7 @@ python mineru_local_multi_gpu.py \
   --limit 10
 
 # 单机扫整个子目录（后台）
-nohup python -u mineru_local_multi_gpu.py \
+nohup python -u 01_mineru_local_multi_gpu.py \
   --input /NAS_TYSK/02Data/大模型三水论文/20261102提供/中文/Zw1.1/pdf/哲学与人文科学 \
   --output /mnt/sdc/sanshui_MD_test \
   --gpus 0,1 \
@@ -181,7 +175,7 @@ pgrep -af 'mineru_local_multi_gpu|mineru -p'
 | `--mineru-chunk-size` | `25` | **单次 mineru CLI 篇数**；隔离 EngineCore 挂掉后的连坐 |
 | `--max-bytes` | `10485760` | 大于该体积的 PDF 延后到队尾；`0` 关闭 |
 | `--order` | `size-balanced` | `size-balanced` / `small-first` / `large-first` / `as-is`；推荐 size-balanced |
-| `--keep-output` | `md-images` | `md-images`=只留 md+images；`all`=MinerU 整包 |
+| `--keep-output` | `md-images` | `md-images`=只留 md+images；`md`=只留 md；`all`=MinerU 整包 |
 | （自动） | — | 成功后回写 file-list：`ocr_status=ok`、`ocr_finished_at`；同 shard 单写者 |
 | `--limit` | `0` | `>0` 时只处理前 N 个；`0` 表示全部 |
 | `--backend` | `hybrid-engine` | 传给 `mineru -b` |
@@ -200,7 +194,7 @@ tail -f {output}/_logs/<run-id>/gpu*_batch*.log
 
 ## 输出约定
 
-- 每个 PDF → `{output}/{相对路径}/{stem}/`，默认内含 `*.md`、`images/` 与 `.success` 标记
+- 每个 PDF → `{output}/{相对路径}/{stem}/`，默认内含 `*.md`、`images/` 与 `.success` 标记；`--keep-output md` 时无 `*.md`（及 `.success`）
 - 当前 OUT 已有 `.success` → **跳过**（可安全重跑）；TSV `ok` 仅作账本/回填，不足以单独跳过
 - 日志目录：`{output}/_logs/<run-id>/`（默认 `shard_XX` 或主机名）
 - 批日志：`gpu{N}_batchXXXXX.log`；失败列表：`failed_local.txt`（追加写入）

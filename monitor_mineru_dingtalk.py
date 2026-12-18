@@ -28,6 +28,7 @@ import hmac
 import json
 import os
 import re
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -35,6 +36,7 @@ import urllib.request
 from datetime import datetime
 from glob import glob
 from pathlib import Path
+from contextlib import contextmanager
 
 PROGRESS_RE = re.compile(
     r'\[progress\].*?ok\+skip=(\d+)\s+failed=(\d+)\s+batches=(\d+)/(\d+)'
@@ -52,6 +54,7 @@ FOUND_RE = re.compile(
 VERSION_RE = re.compile(r'mineru_local_multi_gpu\.py\s+(v[\d.]+)')
 START_RE = re.compile(r'^\[([^\]]+)\].*mineru_local_multi_gpu\.py\s+v')
 TS_RE = re.compile(r'^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]')
+FINISHED_RE = re.compile(r'\bFINISHED\b')
 
 
 def parse_log(path: Path) -> dict:
@@ -76,6 +79,7 @@ def parse_log(path: Path) -> dict:
         'status': '',
         'last_line': '',
         'last_ts': '',
+        'finished': False,
     }
     try:
         # 大日志：头读启动配置（Found/order/version），尾读最新进度，避免只读尾部丢总数
@@ -151,6 +155,12 @@ def parse_log(path: Path) -> dict:
             break
     if best_prog:
         info.update(best_prog)
+    # 尾部出现 FINISHED → 整 shard 已结束，钉钉推送应跳过
+    for L in reversed(lines[-80:]):
+        if FINISHED_RE.search(L):
+            info['finished'] = True
+            info['status'] = L.strip()[-200:]
+            break
     return info
 
 
@@ -202,6 +212,21 @@ def dingtalk_sign(secret: str) -> tuple[str, str]:
     return timestamp, sign
 
 
+@contextmanager
+def _force_ipv4_dns():
+    """本机常有 Tailscale ULA IPv6、却无公网 IPv6 路由；强制只解析 A 记录。"""
+    orig = socket.getaddrinfo
+
+    def ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
+        return orig(host, port, socket.AF_INET, type, proto, flags)
+
+    socket.getaddrinfo = ipv4_only  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = orig  # type: ignore[assignment]
+
+
 def send_dingtalk(webhook: str, secret: str | None, title: str, text: str) -> None:
     url = webhook
     if secret:
@@ -218,8 +243,9 @@ def send_dingtalk(webhook: str, secret: str | None, title: str, text: str) -> No
         headers={'Content-Type': 'application/json; charset=utf-8'},
         method='POST',
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = json.loads(resp.read().decode('utf-8', errors='ignore'))
+    with _force_ipv4_dns():
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode('utf-8', errors='ignore'))
     if payload.get('errcode', 0) != 0:
         raise RuntimeError(f'DingTalk API error: {payload}')
 
@@ -275,7 +301,23 @@ def main() -> None:
         if not paths:
             text = f'### {args.title}\n\n未找到日志：{patterns}'
         else:
-            infos = [parse_log(p) for p in paths]
+            infos_all = [parse_log(p) for p in paths]
+            skipped = [i['name'] for i in infos_all if i.get('finished')]
+            infos = [i for i in infos_all if not i.get('finished')]
+            if skipped:
+                print(
+                    datetime.now().isoformat(timespec='seconds'),
+                    'skip finished:',
+                    ', '.join(skipped),
+                    flush=True,
+                )
+            if not infos:
+                print(
+                    datetime.now().isoformat(timespec='seconds'),
+                    'no active shards; skip dingtalk',
+                    flush=True,
+                )
+                return
             text = build_markdown(infos, args.title)
         print(datetime.now().isoformat(timespec='seconds'), 'push', flush=True)
         print(text, flush=True)

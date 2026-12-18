@@ -17,7 +17,7 @@ No Router / no --api-url. Each GPU consumes disjoint batches.
 
 索引工具见 build_pdf_index.py。
 """
-__version__ = '1.5.5'
+__version__ = '1.5.6'
 
 import argparse
 import csv
@@ -55,9 +55,11 @@ def _keep_output_file(rel: Path, mode: str) -> bool:
     """Whether to persist a file under a document result dir."""
     if mode == 'all':
         return True
-    # md-images: only *.md and anything under images/
     if rel.suffix.lower() == '.md':
         return True
+    # md: only *.md；md-images: *.md + anything under images/
+    if mode == 'md':
+        return False
     return 'images' in rel.parts
 
 
@@ -69,6 +71,7 @@ def copy_tree_data(src: Path, dst: Path, keep: str = 'md-images') -> None:
 
     keep:
       - md-images（默认）：只留 ``*.md`` 与 ``images/``，丢掉 origin/layout PDF、json 等
+      - md：只留 ``*.md``，不落盘 images/
       - all：MinerU 原始整包
     """
     src = Path(src)
@@ -880,8 +883,9 @@ def main():
     ap.add_argument('--progress-interval', type=float, default=30.0,
                     help='总体进度心跳间隔（秒）；<=0 关闭')
     ap.add_argument(
-        '--keep-output', choices=('md-images', 'all'), default='md-images',
+        '--keep-output', choices=('md-images', 'md', 'all'), default='md-images',
         help='写入 --output 时保留内容：md-images=仅 *.md+images/（默认）；'
+             'md=仅 *.md（不落盘 images/）；'
              'all=MinerU 整包（含 origin/layout pdf、json）',
     )
     args = ap.parse_args()

@@ -15,13 +15,15 @@
 
 ## 第一步：PDF 转 Markdown
 
-`01_mineru_local_multi_gpu.py`（v1.5.5）把目录内 PDF 递归转为 Markdown。每张 GPU 独立跑本地 MinerU（无 Router / 无远程 API），支持断点续跑、进度条、**索引分片多机并行**。控制台日志带时间戳；索引模式默认不做逐文件 NAS `stat`，启动更快。中间临时目录默认在本地盘（`--temp-dir`，勿用 NAS）。多机共用 `--output` 时，批处理日志写在 `_logs/<run-id>/`（默认取分片文件名）。
+`01_mineru_local_multi_gpu.py`（v1.5.6）把目录内 PDF 递归转为 Markdown。每张 GPU 独立跑本地 MinerU（无 Router / 无远程 API），支持断点续跑、进度条、**索引分片多机并行**。控制台日志带时间戳；索引模式默认不做逐文件 NAS `stat`，启动更快。中间临时目录默认在本地盘（`--temp-dir`，勿用 NAS）。多机共用 `--output` 时，批处理日志写在 `_logs/<run-id>/`（默认取分片文件名）。
+
+**v1.5.6**：`--keep-output md` 可只落盘 `*.md`、不写 `images/`。
 
 **v1.5.5**：默认 `--order size-balanced`（按体积 round-robin 分批，每批体量接近），避免 `small-first` 越往后越慢。
 
 **v1.5.4**：跳过逻辑以**当前 `--output` 下的 `.success`** 为准；仅 TSV `ocr_status=ok` 但磁盘无 `.success` 会重做（`stale_tsv_ok_no_success`），避免换 OUT 后空跳过。
 
-**v1.5.3**：默认 `--keep-output md-images`，落盘只留 `*.md` + `images/`；需要整包时加 `--keep-output all`。可用 `clean_md_output.py` 清理历史整包输出。
+**v1.5.3**：默认 `--keep-output md-images`，落盘只留 `*.md` + `images/`；只要 md 不要图用 `--keep-output md`；需要整包时加 `--keep-output all`。可用 `clean_md_output.py` 清理历史整包输出。
 
 **v1.5.2**：同卡多实例默认 `--engine-init-lock auto`，冷启 EngineCore 互斥，避免显存 profile 互踩。
 
@@ -29,7 +31,7 @@
 
 **v1.5.0**：`--order small-first` + `--max-bytes`；成功后回写 TSV `ocr_status`；同 shard 单写者；`.success` 可回填。
 
-索引工具：`build_pdf_index.py`（扫 PDF → 全量索引 + N 分片；可用 `--balance bytes` / `--from-index` 重切）。
+索引工具：`build_pdf_index.py`（扫 PDF → 全量索引 + N 分片；可用 `--balance bytes` / `--from-index` 重切；可用 `--large-bytes` / `--large-shards` 拆大文件；`--ext` 可扫非 PDF）。
 
 本机对齐版本：`mineru==3.4.5`（conda 环境约 8.4G；参考依赖 `torch==2.11.0` / `vllm==0.20.2`）。
 
@@ -76,9 +78,17 @@ python build_pdf_index.py \
   --shards 5 \
   --balance bytes \
   --shard-order small-first
+
+# 可选：≥10MiB 拆到 large 分片（主分片 + large 分片）
+python build_pdf_index.py \
+  --input /path/to/pdf_root \
+  --output /path/to/pdf_index \
+  --shards 9 \
+  --large-bytes 10485760 \
+  --large-shards 2
 ```
 
-生成：`all_pdfs.tsv`、`shard_00.tsv`…、`shards_manifest.tsv`。  
+生成：`all_pdfs.tsv`、`shard_00.tsv`…、可选 `large_ge_*.tsv`、`shards_manifest.tsv`。  
 索引列：`rel_path bytes mtime_ns batch lang doc_id`（相对建索引时的论文根目录）。  
 `--balance bytes`（默认）按文件大小贪心均分；`--shard-order small-first`（默认）保证每片 FIFO 先吃小文件。  
 `bytes` 均分时分配算法内部是大文件优先入桶，**若不做片内重排，队首会全是巨本**。
@@ -215,7 +225,7 @@ pgrep -af '01_mineru_local_multi_gpu|mineru -p|mineru.cli.fast_api'
 | `--mineru-chunk-size` | `25` | 单次 mineru CLI 篇数；隔离 EngineCore 挂掉连坐 |
 | `--max-bytes` | `10485760` | 大于该体积延后到队尾；`0` 关闭 |
 | `--order` | `size-balanced` | `size-balanced` / `small-first` / `large-first` / `as-is` |
-| `--keep-output` | `md-images` | `md-images`=只留 md+images；`all`=MinerU 整包 |
+| `--keep-output` | `md-images` | `md-images`=只留 md+images；`md`=只留 md；`all`=MinerU 整包 |
 | （file-list 回写） | — | 成功后写 `ocr_status=ok`、`ocr_finished_at`；每批 flush |
 | `--limit` | `0` | `>0` 时只处理前 N 个；`0` 表示全部 |
 | `--backend` | `hybrid-engine` | 传给 `mineru -b` |
@@ -232,7 +242,7 @@ tail -f {output}/_logs/<run-id>/gpu*_batch*.log
 
 ### 输出
 
-- 每个 PDF → `{output}/{相对路径}/{stem}/`，默认内含 `*.md`、`images/` 与 `.success` 标记
+- 每个 PDF → `{output}/{相对路径}/{stem}/`，默认内含 `*.md`、`images/` 与 `.success` 标记；`--keep-output md` 时无 `*.md`（及 `.success`）
 - 当前 OUT 已有 `.success` → 跳过（可安全重跑）；TSV `ok` 仅作账本/回填，不足以单独跳过
 - 日志目录：`{output}/_logs/<run-id>/`（默认 `shard_XX` 或主机名）
 - 批日志：`gpu{N}_batchXXXXX.log`；失败列表：`failed_local.txt`（追加写入）
